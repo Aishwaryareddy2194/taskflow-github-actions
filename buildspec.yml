@@ -1,0 +1,26 @@
+# Retained for reference if you later run this project with AWS CodeBuild.
+# The GitHub Actions workflow does not use this file.
+version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - pip install -r requirements.txt
+      - pip install pytest flake8
+  pre_build:
+    commands:
+      - python -m compileall -q app.py
+      - flake8 app.py tests --max-line-length=120 --extend-ignore=E402
+  build:
+    commands:
+      - pytest -q
+artifacts:
+  files:
+    - '**/*'
+  discard-paths: no
+  exclude-paths:
+    - '.git/**/*'
+    - '.venv/**/*'
+    - '__pycache__/**/*'
+    - '.pytest_cache/**/*'
