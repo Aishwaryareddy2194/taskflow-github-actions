@@ -1,11 +1,17 @@
+
 AWSTemplateFormatVersion: '2010-09-09'
+
 Description: TaskFlow GitHub Actions lab resources - ECR, S3, CodeDeploy and DynamoDB. Targets an existing tagged EC2 instance.
+
 Parameters:
   Ec2ProjectTagValue:
     Type: String
     Default: taskflow
-    Description: Value of the Project tag on the EC2 instance that has the CodeDeploy agent and an instance profile with ECR pull access.
+    Description: Value of the Project tag on the existing EC2 instance.
+
 Resources:
+
+  # ECR Repository
   TaskFlowRepository:
     Type: AWS::ECR::Repository
     Properties:
@@ -14,7 +20,25 @@ Resources:
         ScanOnPush: true
       ImageTagMutability: MUTABLE
       LifecyclePolicy:
-        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep latest 20 tagged images","selection":{"tagStatus":"tagged","tagPrefixList":[""],"countType":"imageCountMoreThan","countNumber":20},"action":{"type":"expire"}}]}'
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep latest 20 container images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 20
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+  # S3 Artifact Bucket
   ArtifactBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -29,6 +53,8 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+
+  # CodeDeploy IAM Role
   TaskFlowCodeDeployRole:
     Type: AWS::IAM::Role
     Properties:
@@ -41,11 +67,15 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRole
+
+  # CodeDeploy Application
   TaskFlowCodeDeployApplication:
     Type: AWS::CodeDeploy::Application
     Properties:
       ApplicationName: taskflow-github-actions
       ComputePlatform: Server
+
+  # CodeDeploy Deployment Group
   TaskFlowDeploymentGroup:
     Type: AWS::CodeDeploy::DeploymentGroup
     Properties:
@@ -59,7 +89,10 @@ Resources:
           Type: KEY_AND_VALUE
       AutoRollbackConfiguration:
         Enabled: true
-        Events: [DEPLOYMENT_FAILURE]
+        Events:
+          - DEPLOYMENT_FAILURE
+
+  # DynamoDB Audit Table
   TaskFlowAuditTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -71,14 +104,26 @@ Resources:
       KeySchema:
         - AttributeName: run_id
           KeyType: HASH
+
 Outputs:
+
   ArtifactBucket:
+    Description: S3 bucket for deployment artifacts
     Value: !Ref ArtifactBucket
+
   EcrRepositoryUri:
+    Description: ECR repository URI
     Value: !GetAtt TaskFlowRepository.RepositoryUri
+
   CodeDeployApplication:
+    Description: CodeDeploy application name
     Value: !Ref TaskFlowCodeDeployApplication
+
   CodeDeployDeploymentGroup:
+    Description: CodeDeploy deployment group
     Value: !Ref TaskFlowDeploymentGroup
+
   AuditTable:
+    Description: DynamoDB audit table name
     Value: !Ref TaskFlowAuditTable
+
