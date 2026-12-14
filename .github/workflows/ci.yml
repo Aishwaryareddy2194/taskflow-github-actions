@@ -3,7 +3,8 @@ name: TaskFlow CI/CD
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -20,14 +21,18 @@ env:
   ECR_REPOSITORY: taskflow-app
 
 jobs:
+
+  # STAGE 1: Lint and Unit Tests
   test:
     name: Stage 1 - Lint and unit test
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source code
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
@@ -38,13 +43,16 @@ jobs:
           python -m pip install -r requirements.txt pytest flake8
 
       - name: Lint
-        run: flake8 app.py tests --max-line-length=120 --extend-ignore=E402
+        run: |
+          flake8 app.py tests --max-line-length=120 --extend-ignore=E402
 
-      - name: Unit tests
+      - name: Run unit tests
         run: |
           export PYTHONPATH="${GITHUB_WORKSPACE}"
           python -m pytest -q
 
+
+  # STAGE 2: Provision AWS Infrastructure
   infrastructure:
     name: Stage 2 - Provision AWS infrastructure
     needs: test
@@ -57,30 +65,28 @@ jobs:
       audit_table: ${{ steps.outputs.outputs.audit_table }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source code
+        uses: actions/checkout@v4
 
+      # NEW OIDC DIAGNOSTIC STEP
       - name: Debug GitHub OIDC claims
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
-        run: |
-          TOKEN=$(curl -sS \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
-            | jq -r '.value')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com');
+            const payload = JSON.parse(
+              Buffer.from(token.split('.')[1], 'base64url').toString()
+            );
 
-          echo "$TOKEN" | python -c '
-          import sys, json, base64
-          token = sys.stdin.read().strip()
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-          print("Issuer:", claims.get("iss"))
-          print("Audience:", claims.get("aud"))
-          print("Subject:", claims.get("sub"))
-          '
+            core.info(`Issuer: ${payload.iss}`);
+            core.info(`Audience: ${payload.aud}`);
+            core.info(`Subject: ${payload.sub}`);
 
-      - uses: aws-actions/configure-aws-credentials@v4
+            core.info(`Repository: ${context.repo.owner}/${context.repo.repo}`);
+            core.info(`Branch: ${context.ref}`);
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -93,7 +99,7 @@ jobs:
             --parameter-overrides Ec2ProjectTagValue="${{ vars.EC2_PROJECT_TAG_VALUE }}" \
             --capabilities CAPABILITY_NAMED_IAM
 
-      - name: Read stack outputs
+      - name: Read CloudFormation outputs
         id: outputs
         run: |
           OUT=$(aws cloudformation describe-stacks \
@@ -109,18 +115,24 @@ jobs:
 
           echo "audit_table=$(echo "$OUT" | jq -r '.[] | select(.OutputKey=="AuditTable") | .OutputValue')" >> "$GITHUB_OUTPUT"
 
+
+  # STAGE 3: Build, Scan and Push Docker Image
   docker:
     name: Stage 3 - Build, scan and push Docker image
-    needs: [test, infrastructure]
+    needs:
+      - test
+      - infrastructure
     runs-on: ubuntu-latest
 
     outputs:
       image_uri: ${{ steps.image.outputs.image_uri }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source code
+        uses: actions/checkout@v4
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -129,9 +141,10 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build image
+      - name: Build Docker image
         run: |
-          docker build -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA} .
+          docker build \
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA} .
 
       - name: Scan image for critical vulnerabilities
         uses: aquasecurity/trivy-action@0.28.0
@@ -143,24 +156,31 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL
 
-      - name: Push image
+      - name: Push Docker image to ECR
         run: |
-          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}
+          docker push \
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}
 
       - name: Export image URI
         id: image
         run: |
           echo "image_uri=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
+
+  # STAGE 4: Deploy Through AWS CodeDeploy
   deployment:
     name: Stage 4 - Deploy through CodeDeploy
-    needs: [docker, infrastructure]
+    needs:
+      - docker
+      - infrastructure
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source code
+        uses: actions/checkout@v4
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -193,14 +213,22 @@ jobs:
             --description "TaskFlow commit ${GITHUB_SHA}" \
             --file-exists-behavior OVERWRITE
 
+
+  # STAGE 5: Deployment Audit
   audit:
     name: Stage 5 - Write deployment audit record
-    needs: [test, docker, infrastructure, deployment]
+    needs:
+      - test
+      - docker
+      - infrastructure
+      - deployment
+
     if: always() && needs.infrastructure.result == 'success'
     runs-on: ubuntu-latest
 
     steps:
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
