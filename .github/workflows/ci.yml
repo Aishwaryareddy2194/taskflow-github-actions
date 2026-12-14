@@ -1,3 +1,4 @@
+
 name: TaskFlow CI/CD
 
 on:
@@ -22,34 +23,47 @@ jobs:
   test:
     name: Stage 1 - Lint and unit test
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
+
       - name: Install dependencies
-        run: pip install -r requirements.txt pytest flake8
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest flake8
+
       - name: Lint
         run: flake8 app.py tests --max-line-length=120 --extend-ignore=E402
+
       - name: Unit tests
-        run: pytest -q
+        run: |
+          export PYTHONPATH="${GITHUB_WORKSPACE}"
+          python -m pytest -q
 
   infrastructure:
     name: Stage 2 - Provision AWS infrastructure
     needs: test
     runs-on: ubuntu-latest
+
     outputs:
       bucket: ${{ steps.outputs.outputs.bucket }}
       application: ${{ steps.outputs.outputs.application }}
       deployment_group: ${{ steps.outputs.outputs.deployment_group }}
       audit_table: ${{ steps.outputs.outputs.audit_table }}
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
       - name: Deploy CloudFormation stack
         run: |
           aws cloudformation deploy \
@@ -57,32 +71,47 @@ jobs:
             --stack-name "$STACK_NAME" \
             --parameter-overrides Ec2ProjectTagValue="${{ vars.EC2_PROJECT_TAG_VALUE }}" \
             --capabilities CAPABILITY_NAMED_IAM
+
       - name: Read stack outputs
         id: outputs
         run: |
-          OUT=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].Outputs' --output json)
+          OUT=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].Outputs' \
+            --output json)
+
           echo "bucket=$(echo "$OUT" | jq -r '.[] | select(.OutputKey=="ArtifactBucket") | .OutputValue')" >> "$GITHUB_OUTPUT"
+
           echo "application=$(echo "$OUT" | jq -r '.[] | select(.OutputKey=="CodeDeployApplication") | .OutputValue')" >> "$GITHUB_OUTPUT"
+
           echo "deployment_group=$(echo "$OUT" | jq -r '.[] | select(.OutputKey=="CodeDeployDeploymentGroup") | .OutputValue')" >> "$GITHUB_OUTPUT"
+
           echo "audit_table=$(echo "$OUT" | jq -r '.[] | select(.OutputKey=="AuditTable") | .OutputValue')" >> "$GITHUB_OUTPUT"
 
   docker:
     name: Stage 3 - Build, scan and push Docker image
     needs: [test, infrastructure]
     runs-on: ubuntu-latest
+
     outputs:
       image_uri: ${{ steps.image.outputs.image_uri }}
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
+
       - name: Build image
-        run: docker build -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA} .
+        run: |
+          docker build -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA} .
+
       - name: Scan image for critical vulnerabilities
         uses: aquasecurity/trivy-action@0.28.0
         with:
@@ -92,33 +121,50 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL
+
       - name: Push image
-        run: docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}
+
       - name: Export image URI
         id: image
-        run: echo "image_uri=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "image_uri=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
   deployment:
     name: Stage 4 - Deploy through CodeDeploy
     needs: [docker, infrastructure]
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
       - name: Create CodeDeploy revision
         run: |
           mkdir -p codedeploy-revision/scripts
+
           cp appspec.yml codedeploy-revision/
           cp scripts/*.sh codedeploy-revision/scripts/
-          printf 'IMAGE_URI=%s\nAWS_REGION=%s\n' '${{ needs.docker.outputs.image_uri }}' "$AWS_REGION" > codedeploy-revision/deployment.env
-          cd codedeploy-revision && zip -qr ../taskflow-deployment.zip .
+
+          printf 'IMAGE_URI=%s\nAWS_REGION=%s\n' \
+            '${{ needs.docker.outputs.image_uri }}' \
+            "$AWS_REGION" > codedeploy-revision/deployment.env
+
+          cd codedeploy-revision
+          zip -qr ../taskflow-deployment.zip .
+
       - name: Upload revision and start deployment
         run: |
           KEY="revisions/${GITHUB_SHA}.zip"
-          aws s3 cp taskflow-deployment.zip "s3://${{ needs.infrastructure.outputs.bucket }}/$KEY"
+
+          aws s3 cp taskflow-deployment.zip \
+            "s3://${{ needs.infrastructure.outputs.bucket }}/$KEY"
+
           aws deploy create-deployment \
             --application-name "${{ needs.infrastructure.outputs.application }}" \
             --deployment-group-name "${{ needs.infrastructure.outputs.deployment_group }}" \
@@ -131,11 +177,13 @@ jobs:
     needs: [test, docker, infrastructure, deployment]
     if: always() && needs.infrastructure.result == 'success'
     runs-on: ubuntu-latest
+
     steps:
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
       - name: Record pipeline audit details
         env:
           TABLE_NAME: ${{ needs.infrastructure.outputs.audit_table }}
@@ -146,15 +194,34 @@ jobs:
           DEPLOYER: ${{ github.actor }}
           COMMIT_SHA: ${{ github.sha }}
           STARTED_AT: ${{ github.run_started_at }}
+
         run: |
           END_EPOCH=$(date +%s)
           START_EPOCH=$(date -d "$STARTED_AT" +%s 2>/dev/null || echo "$END_EPOCH")
           DURATION=$((END_EPOCH-START_EPOCH))
+
           ITEM=$(jq -n \
             --arg id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --arg commit "$COMMIT_SHA" --arg deployer "$DEPLOYER" \
+            --arg commit "$COMMIT_SHA" \
+            --arg deployer "$DEPLOYER" \
             --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --argjson duration "$DURATION" --arg test "$TEST_RESULT" \
-            --arg docker "$DOCKER_RESULT" --arg infra "$INFRA_RESULT" --arg deploy "$DEPLOY_RESULT" \
-            '{run_id:{S:$id},commit_sha:{S:$commit},deployer:{S:$deployer},timestamp:{S:$timestamp},build_duration_seconds:{N:($duration|tostring)},test_result:{S:$test},docker_result:{S:$docker},infrastructure_result:{S:$infra},deployment_result:{S:$deploy}}')
-          aws dynamodb put-item --table-name "$TABLE_NAME" --item "$ITEM"
+            --argjson duration "$DURATION" \
+            --arg test "$TEST_RESULT" \
+            --arg docker "$DOCKER_RESULT" \
+            --arg infra "$INFRA_RESULT" \
+            --arg deploy "$DEPLOY_RESULT" \
+            '{
+              run_id:{S:$id},
+              commit_sha:{S:$commit},
+              deployer:{S:$deployer},
+              timestamp:{S:$timestamp},
+              build_duration_seconds:{N:($duration|tostring)},
+              test_result:{S:$test},
+              docker_result:{S:$docker},
+              infrastructure_result:{S:$infra},
+              deployment_result:{S:$deploy}
+            }')
+
+          aws dynamodb put-item \
+            --table-name "$TABLE_NAME" \
+            --item "$ITEM"
